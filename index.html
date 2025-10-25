@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Lisbon 1755 — Demo</title>
+<style>
+  html,body{height:100%;margin:0;background:#0b1220;color:#ddd;font-family:system-ui,Arial}
+  .wrap{height:100%;display:flex;align-items:center;justify-content:center}
+  canvas{image-rendering:pixelated;border:8px solid #0b1220;background:#6aa0ff;}
+  .ui{position:fixed;left:16px;top:16px;color:#fff}
+  button{background:#222;color:#fff;border:1px solid #444;padding:.4rem .6rem;border-radius:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="game" width="320" height="180"></canvas>
+</div>
+<div class="ui" id="ui"></div>
+<script>
+/*
+  Lisbon 1755 — Demo (single-file)
+  - Low-res pixel canvas (320x180) scaled by CSS for pixelated 16-bit aesthetic.
+  - Scenes: title -> character select -> church demo
+  - Interact with NPCs (press Z/Space) ; speaking with Pope triggers quake & collapse; black cat appears at window = end of demo
+  - No external assets; sprites are generated from tiny pixel maps.
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const SCALE = Math.floor(Math.min(window.innerWidth/320, window.innerHeight/180));
+canvas.style.width = (320*SCALE) + 'px';
+canvas.style.height = (180*SCALE) + 'px';
+
+// nearest-neighbor crisp pixels
+ctx.imageSmoothingEnabled = false;
+
+let keys = {};
+window.addEventListener('keydown', e => { keys[e.key] = true; if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','w','a','s','d'].includes(e.key)) e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// Simple sprite generator from tiny pixel maps (strings)
+function makeSprite(map, palette){
+  const w = map[0].length, h = map.length;
+  const cvs = document.createElement('canvas'); cvs.width=w; cvs.height=h; const c=cvs.getContext('2d');
+  const img = c.createImageData(w,h);
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      const ch = map[y][x];
+      let col = [0,0,0,0];
+      if(ch !== ' ' && palette[ch]) col = palette[ch];
+      const i = (y*w + x)*4;
+      img.data[i]=col[0]; img.data[i+1]=col[1]; img.data[i+2]=col[2]; img.data[i+3]=col[3]===undefined?255:col[3];
+    }
+  }
+  c.putImageData(img,0,0);
+  return cvs;
+}
+
+// palettes
+const palettes = {
+  skin: { '1':[244,219,184,255], '2':[200,150,120,255], ' ':[0,0,0,0] },
+  maid: { 'r':[60,120,180,255],'d':[30,60,90,255],'w':[230,230,230,255],'1':[244,219,184,255],' ':[0,0,0,0] },
+  marques: { 'b':[120,20,20,255],'g':[200,160,60,255],'1':[244,219,184,255],' ':[0,0,0,0] },
+  pope: { 'w':[240,240,240,255],'g':[200,180,160,255],'1':[244,219,184,255],' ':[0,0,0,0] },
+  cat: { 'k':[10,10,10,255],'g':[40,120,40,255],' ':[0,0,0,0] }
+};
+
+// tiny pixel maps (very small sprites scaled when drawing)
+const spr = {
+  maid: makeSprite([
+    " xx ",
+    "xwwx",
+    "x11x",
+    " x x"
+  ], palettes.maid),
+
+  marques: makeSprite([
+    " xx ",
+    "xbgx",
+    "x11x",
+    " x x"
+  ], palettes.marques),
+
+  pope: makeSprite([
+    " xxx ",
+    "xwwwx",
+    "x111x",
+    " x x "
+  ], palettes.pope),
+
+  npc_priest: makeSprite([
+    " xx ",
+    "xggx",
+    "x11x",
+    " x x"
+  ], palettes.maid),
+
+  cat: makeSprite([
+    " kk ",
+    "kkkk",
+    " k k"
+  ], palettes.cat),
+
+  tile_window: makeSprite([
+    "gg",
+    "gg"
+  ], palettes.cat)
+};
+
+// scale-draw helper for pixel sprites
+function drawSprite(img, x, y, scale=3){ ctx.imageSmoothingEnabled=false; ctx.drawImage(img, x, y, img.width*scale, img.height*scale); }
+
+// Scenes
+let scene = 'title';
+let player = { choice: null, x: 140, y: 100, sprite: null };
+let camera = { x:0, y:0 };
+
+// world objects (church interior)
+const world = {
+  npcs: [
+    { id:'pope', name:'Pope', x:180, y:60, sprite: spr.pope, interacted:false },
+    { id:'priest', name:'Father Miguel', x:220, y:100, sprite: spr.npc_priest, interacted:false }
+  ],
+  window: { x:260, y:30, w:32, h:32, hasCat:false }
+};
+
+let quake = { active:false, t:0, duration:2000 };
+let demoEnded = false;
+
+function resetPlayerForChoice(choice){
+  player.choice = choice;
+  if(choice === 'female'){
+    player.sprite = spr.maid; player.x=100; player.y=110;
+  } else {
+    player.sprite = spr.marques; player.x=140; player.y=110;
+  }
+}
+
+// simple dialog system
+let dialog = null; // {lines:[], index, onClose}
+function say(lines, onClose){ dialog = { lines, index:0, onClose }; }
+
+function update(dt){
+  if(scene === 'title'){
+    if(keys.Enter || keys[' ']) { scene='select'; keys.Enter=false; keys[' ']=false; }
+  } else if(scene === 'select'){
+    if(keys.ArrowLeft || keys.a){ resetPlayerForChoice('female'); scene='church'; keys.ArrowLeft=false; keys.a=false; }
+    if(keys.ArrowRight || keys.d){ resetPlayerForChoice('male'); scene='church'; keys.ArrowRight=false; keys.d=false; }
+  } else if(scene === 'church'){
+    if(dialog){ // advance dialog
+      if(keys.Space || keys.z){ dialog.index++; keys.Space=false; keys.z=false; if(dialog.index >= dialog.lines.length){ const cb = dialog.onClose; dialog=null; if(cb) cb(); }}
+      return;
+    }
+    // movement
+    let speed = 40; if(keys.Shift) speed = 80;
+    let dx=0, dy=0;
+    if(keys.ArrowLeft || keys.a) dx=-1;
+    if(keys.ArrowRight || keys.d) dx=1;
+    if(keys.ArrowUp || keys.w) dy=-1;
+    if(keys.ArrowDown || keys.s) dy=1;
+    if(dx||dy){ const len = Math.hypot(dx,dy); player.x += (dx/ (len||1)) * speed * dt; player.y += (dy/ (len||1)) * speed * dt; }
+
+    // interaction
+    if((keys.z || keys.Space) && !dialog){
+      // check NPCs in interaction range
+      for(const n of world.npcs){
+        if(dist(player.x,player.y,n.x,n.y) < 20){
+          // special behavior: speaking with pope triggers quake
+          if(n.id === 'pope'){
+            n.interacted = true;
+            say(["You speak with the Pope.","His blessing is solemn..."], () => { startQuake(); });
+            return;
+          } else {
+            n.interacted = true;
+            say([`You speak with ${n.name}.`,"They wish you well."], ()=>{});
+            return;
+          }
+        }
+      }
+    }
+
+    // quake update
+    if(quake.active){ quake.t += dt*1000; if(quake.t > quake.duration) { quake.active=false; quake.t=quake.duration; demoEnded=true; world.window.hasCat=true; }
+    }
+  }
+}
+
+function startQuake(){ if(quake.active) return; quake.active=true; quake.t=0; }
+
+function dist(x1,y1,x2,y2){ return Math.hypot(x1-x2,y1-y2); }
+
+function render(){
+  // clear
+  ctx.fillStyle = '#6aa0ff'; ctx.fillRect(0,0,320,180);
+
+  if(scene === 'title'){
+    drawCenteredText('Lisbon 1755 — Demo', 90, 14);
+    drawCenteredText('Press Enter to begin', 120, 10);
+    drawCenteredText('A short playable demo — 2D pixel', 150, 8);
+  } else if(scene === 'select'){
+    drawCenteredText('Choose your character', 40, 10);
+    // female box
+    ctx.fillStyle='#203050'; ctx.fillRect(30,60,110,80);
+    drawSprite(spr.maid, 50, 80, 8);
+    write('Female — Maid (Church)', 40, 160, 8);
+    // male box
+    ctx.fillStyle='#402020'; ctx.fillRect(180,60,110,80);
+    drawSprite(spr.marques, 200,80,8);
+    write('Male — Marquês', 200, 160, 8);
+    drawCenteredText('Left = Female — Right = Male (← →)', 150, 8);
+  } else if(scene === 'church'){
+    // draw floor / walls
+    ctx.fillStyle='#efe6d8'; ctx.fillRect(20,20,280,140); // floor
+    // simple pillars
+    ctx.fillStyle='#c9b79b'; ctx.fillRect(34,20,8,140); ctx.fillRect(278,20,8,140);
+
+    // window
+    ctx.fillStyle='#000'; ctx.fillRect(world.window.x, world.window.y, world.window.w, world.window.h);
+    // window pane
+    drawSprite(spr.tile_window, world.window.x+2, world.window.y+2, 4);
+
+    // NPCs
+    for(const n of world.npcs){
+      const shakeOff = quake.active? Math.sin(perf()*0.05)*2 : 0;
+      drawSprite(n.sprite, n.x + shakeOff, n.y, 6);
+      // name
+      write(n.name, n.x-10, n.y-8, 6);
+    }
+
+    // player with quake offset
+    let qoffx=0,qoffy=0;
+    if(quake.active){ const q = Math.sin(perf()*0.1)*4*(1 - quake.t/quake.duration); qoffx = q; qoffy = Math.cos(perf()*0.07)*4*(1 - quake.t/quake.duration); }
+    drawSprite(player.sprite, player.x + qoffx, player.y + qoffy, 6);
+
+    // HUD hint
+    write('Move: arrows / WASD   Interact: Z / Space', 8, 172, 6);
+
+    // quake visual effects
+    if(quake.active){
+      const shake = Math.sin(perf()*0.1)*6*(1 - quake.t/quake.duration);
+      // screen shake overlay
+      ctx.save();
+      ctx.globalAlpha = 0.08 + 0.2*(quake.t/quake.duration);
+      ctx.fillStyle = '#000'; ctx.fillRect(0,0,320,180);
+      ctx.restore();
+
+      // falling debris lines
+      const debrisCount = 8;
+      for(let i=0;i<debrisCount;i++){
+        const x = 30 + ((i*31) % 260) + (perf()*0.5 % 20);
+        const y = 10 + (quake.t/quake.duration)*120 + (i*17 % 50);
+        ctx.fillStyle = '#6b4b30'; ctx.fillRect(x, y, 2, 6 + i%3);
+      }
+    }
+
+    // if collapsed (demo end), show cat at window and text
+    if(demoEnded){
+      drawSprite(spr.cat, world.window.x + 8, world.window.y + 6, 6);
+      drawCenteredText('Everything collapses. A black cat watches the ruins.', 140, 7);
+      drawCenteredText('--- END OF DEMO ---', 155, 9);
+    }
+  }
+
+  // dialog box
+  if(dialog){
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(8,120,304,48);
+    ctx.strokeStyle='#fff'; ctx.strokeRect(8,120,304,48);
+    ctx.fillStyle='#fff'; ctx.font='8px monospace';
+    const line = dialog.lines[Math.max(0,Math.min(dialog.lines.length-1, dialog.index))];
+    wrapText(line, 16, 132, 288, 8);
+    drawCenteredText('[Press Z / Space to continue]', 162, 7, '#ccc');
+  }
+}
+
+function perf(){ return performance.now(); }
+
+function write(txt,x,y,size=8){ ctx.font = size+'px monospace'; ctx.fillStyle='#222'; ctx.fillText(txt, x+1, y+1); ctx.fillStyle='#fff'; ctx.fillText(txt, x, y); }
+function drawCenteredText(txt,y,size=12,color='#fff'){ ctx.font=size+'px monospace'; ctx.fillStyle='#000'; const w=ctx.measureText(txt).width; ctx.fillText(txt, (320-w)/2+1, y+1); ctx.fillStyle=color; ctx.fillText(txt, (320-w)/2, y); }
+
+function wrapText(text, x, y, maxWidth, lineHeight){ ctx.font='8px monospace'; const words = text.split(' '); let line = ''; let yy = y; for(let n=0;n<words.length;n++){ const test = line + words[n] + ' '; const metrics = ctx.measureText(test); if(metrics.width > maxWidth && n>0){ ctx.fillText(line, x, yy); line = words[n] + ' '; yy += lineHeight; } else { line = test; }} ctx.fillText(line, x, yy); }
+
+// Game loop
+let last = performance.now();
+function loop(now){ const dt = Math.min(0.05, (now - last)/1000); update(dt); render(); last = now; requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+
+// click to interact (mouse)
+canvas.addEventListener('click', (e)=>{
+  if(scene==='title'){ scene='select'; return; }
+  if(scene==='select') return;
+  if(scene==='church'){
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / (canvas.clientWidth/320);
+    const y = (e.clientY - rect.top) / (canvas.clientHeight/180);
+    // move player close to click
+    player.x = x; player.y = y;
+  }
+});
+
+// initial flavor text when entering church
+setTimeout(()=>{
+  if(scene==='church' && !dialog){
+    if(player.choice === 'female') say(["You are a maid tending to the convent.","Today the church is quiet. There is a hush in the air."], null);
+    else say(["You are a Marquês visiting the church.","Your coat brushes the marble. The light is gentle."], null);
+  }
+}, 600);
+
+// allow reset with R
+window.addEventListener('keypress', e=>{ if(e.key==='r'){ location.reload(); } });
+
+// expose a tiny help in UI
+document.getElementById('ui').innerHTML = '<strong>Lisbon 1755 — Demo</strong><br>Press R to reload demo';
+
+</script>
+</body>
+</html>
